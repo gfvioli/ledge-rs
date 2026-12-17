@@ -7,7 +7,8 @@ use pyo3::prelude::*;
 
 /// Native extension module.
 #[pymodule]
-fn _ledge_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+#[pyo3(name = "_ledge_rs")]
+fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", ledge_rs_core::VERSION)?;
     Ok(())
 }
