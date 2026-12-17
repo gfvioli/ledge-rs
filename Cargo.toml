@@ -7,7 +7,6 @@ version = "0.0.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/gfvioli/ledge-rs"
-homepage = "https://github.com/gfvioli/ledge-rs"
 authors = ["The ledge-rs contributors"]
 keywords = ["data-lake", "version-control", "object-storage", "lakefs", "s3"]
 categories = ["database", "filesystem"]
