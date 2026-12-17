@@ -1,0 +1,23 @@
+[package]
+name = "ledge-rs-cli"
+description = "Command-line interface for ledge-rs"
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "ledge"
+path = "src/main.rs"
+
+[dependencies]
+ledge-rs-core.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true

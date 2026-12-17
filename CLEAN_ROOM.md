@@ -1,0 +1,84 @@
+# The clean-room wall
+
+ledge-rs reimplements the *ideas* of lakeFS (branches, commits, diff and merge over object storage) without using any of its *code*. This document is the policy. [`tools/clean-room/wall.py`](tools/clean-room/wall.py) is the enforcement. If the two disagree, fix whichever one is wrong in the same pull request.
+
+> This is an engineering policy, not legal advice. It should be reviewed by a lawyer before the project's first public release.
+
+## Why a wall
+
+- From release 1.87.0, lakeFS (server and clients) is under the Business Source License 1.1. Releases before 1.87.0 remain Apache-2.0. See the [license change pull request](https://github.com/treeverse/lakeFS/pull/10536) and the [LICENSE](https://github.com/treeverse/lakeFS/blob/master/LICENSE).
+- The [lakeFS README](https://github.com/treeverse/lakeFS/blob/master/README.md) says Treeverse considers sharing lakeFS source with an AI agent a license violation and reserves the right to take legal action.
+- ledge-rs is written mostly by AI agents. An agent cannot "unsee" what is put in its context, so the only safe rule is that **no lakeFS source ever enters an agent's context**, from any version, under any license.
+
+Note that older lakeFS releases are Apache-2.0, so copying from them would probably be legal. We still forbid it. The point of ledge-rs is new engineering work that can be shown to be independent.
+
+## The rules
+
+1. **Allowed sources.** Use only these:
+   - the public documentation at `docs.lakefs.io` and `lakefs.io`, including the rendered API reference;
+   - the lakeFS `README` and `LICENSE` files;
+   - discussion pages on GitHub (issues, release notes, pull request conversations), but never diffs;
+   - the *observed behavior* of a lakeFS release **before 1.87.0**, run as a black box (for example its Docker image), by calling its API and looking at responses.
+2. **Forbidden: source in any form.** This covers lakeFS source code of any version, and anything derived from it:
+   - git clones;
+   - GitHub tree, blob, blame, commit and diff views;
+   - source archives;
+   - Go module downloads and caches, and `pkg.go.dev`;
+   - the source of published client packages (Python SDK, Java/Hadoop clients, npm packages);
+   - code search engines and mirrors;
+   - AI-generated summaries of the repository (for example DeepWiki);
+   - the raw OpenAPI spec file from the repository (use the rendered reference instead).
+3. **Never paste lakeFS source into any AI tool.** This includes the tools used to build ledge-rs, any other AI tool, and AI tools used outside the project.
+4. **Cite your sources.** Every design note in [`docs/design/`](docs/design/) lists the public pages its behavior came from. This is how we can show independent creation later.
+5. **Use the name for description only.** Call ledge-rs "lakeFS-compatible" when describing it. Never use the lakeFS name or logo as ledge-rs branding.
+6. **Running lakeFS is fine; opening it up is not.** Black-box tests may run pre-1.87.0 lakeFS binaries or images. They must not unpack, decompile or inspect what is inside.
+
+Third-party code that integrates with lakeFS but is **not** Treeverse code is outside the wall. Examples are delta-rs's `deltalake-lakefs` crate and `lakefs-spec`. Read their own documentation and licenses as usual.
+
+## Enforcement: one engine, four adapters
+
+The engine has two kinds of rules:
+
+- **Access rules** match actions that would *reach* lakeFS source: URLs, `git`/`gh`/`go`/`pip` commands, and file paths into module or package caches.
+- **Content rules** match text that *is* lakeFS source, such as the lakeFS Go module import path or the header of its Business Source License.
+
+`python3 tools/clean-room/wall.py rules` lists the current rules.
+
+| Adapter | When | Effect |
+| --- | --- | --- |
+| **pi** `.pi/extensions/clean-room-wall.ts` | every tool call | blocked if it matches any rule |
+| | every tool result | replaced with a redaction notice if it contains source |
+| | every user message | not sent if it contains source |
+| **Claude Code** `.claude/settings.json` | `PreToolUse` | blocked |
+| | `UserPromptSubmit` | prompt discarded |
+| | `PostToolUse` | the model is told to disregard the output (Claude Code cannot redact output after the fact) |
+| **git** `.githooks/pre-commit` | each commit | staged files that link to or contain source are refused |
+| **CI** `clean-room` job | each push and pull request | the whole tree is scanned, and the engine's own tests run |
+
+All adapters **fail closed**. If the engine is missing, crashes or times out, the action is blocked.
+
+### Known limits
+
+The wall is a seatbelt, not a vault:
+
+- It recognises known routes to the source. It cannot recognise source text that has been retyped, renamed or translated into another language.
+- Agents without an adapter are not covered. That includes other harnesses, web chat UIs, and agents run outside this repository.
+- Humans can bypass the git hook with `--no-verify`. CI still catches this.
+
+So the rules above bind every contributor, human or AI, whether or not a tool is watching. If you find a gap, add a rule and a test case to `tools/clean-room/test_wall.py` in the same pull request.
+
+## For contributors
+
+Every pull request includes this attestation (it is in the pull request template):
+
+> I have not read lakeFS source code (any version) while working on this change, and no lakeFS source was given to any AI tool used for it.
+
+Contributors who *have* read lakeFS source in the past can still contribute. They disclose it in the pull request, and do not work on the areas they read.
+
+## If something gets through
+
+1. **Stop.** Do not commit, push or keep working in that session.
+2. **Report it.** Open an issue labelled `clean-room` saying what was exposed, to which tool or person, and which files may be affected. Do not quote the source.
+3. **Quarantine.** Revert or close any affected changes. Discard the agent session; do not resume it.
+4. **Rewrite.** A contributor or agent session that was *not* exposed reimplements the affected area from the design note.
+5. **Harden.** Add a rule and test case so the same route is blocked next time.

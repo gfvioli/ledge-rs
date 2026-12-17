@@ -1,0 +1,24 @@
+[package]
+name = "ledge-rs-py"
+description = "Python bindings for ledge-rs"
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false # shipped to PyPI as the `ledge-rs` wheel, not to crates.io
+
+[lib]
+name = "_ledge_rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+ledge-rs-core.workspace = true
+pyo3.workspace = true
+
+[lints]
+workspace = true

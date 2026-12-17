@@ -1,0 +1,3 @@
+#!/bin/sh
+# Clean-room wall: refuse to commit files that link to or contain lakeFS source.
+exec python3 "$(git rev-parse --show-toplevel)/tools/clean-room/wall.py" scan --staged

@@ -1,0 +1,25 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "ledge-rs"
+description = "Git-style version control for data lakes (Python bindings for ledge-rs)"
+readme = "../../README.md"
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
+requires-python = ">=3.10"
+dynamic = ["version"]
+classifiers = [
+  "Programming Language :: Rust",
+  "Programming Language :: Python :: Implementation :: CPython",
+  "Development Status :: 1 - Planning",
+]
+
+[project.urls]
+Repository = "https://github.com/gfvioli/ledge-rs"
+
+[tool.maturin]
+python-source = "python"
+module-name = "ledge_rs._ledge_rs"
+features = ["pyo3/extension-module"]

@@ -1,0 +1,17 @@
+[package]
+name = "ledge-rs-core"
+description = "Core of ledge-rs: Git-style branch, commit, diff and merge over object storage"
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
