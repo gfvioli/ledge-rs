@@ -55,6 +55,7 @@ jobs:
             --set fsck.enabled=true --set 'fsck.repositories={a}' --set fsck.sample=0.01 \
             --set autoscaling.enabled=true --set 'auth.oidc.issuers={https://idp.example.com}' \
             --set auth.oidc.audience=ledge \
+            --set signing.existingSecret=sig --set-string 'signing.trustedKeys=-----BEGIN PUBLIC KEY-----' \
             | /tmp/kc/kubeconform -strict -summary -kubernetes-version 1.33.0
           # CronJob pods must not carry the Service's selector labels (they'd get API traffic)
           helm template t deploy/helm/ledge --set storage=s3://b/x --set auth.bootstrapAdmin.existingSecret=adm \
@@ -63,6 +64,9 @@ jobs:
           # misconfigurations must be refused
           ! helm template t deploy/helm/ledge 2>/dev/null
           ! helm template t deploy/helm/ledge --set storage=s3://b/x 2>/dev/null
+          # a private key must never end up in the trusted (public) keys
+          ! helm template t deploy/helm/ledge --set storage=s3://b/x \
+            --set-string 'signing.trustedKeys=-----BEGIN PRIVATE KEY-----' 2>/dev/null
 
   e2e:
     name: End-to-end on kind

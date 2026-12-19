@@ -179,6 +179,42 @@ fn fsck_reports_damage() {
     assert_eq!(v["problems"][0]["kind"], "data-checksum");
 }
 
+/// Signed commits (ADR 0009) with an embedded repository: signed while
+/// the key is configured; an unsigned commit afterwards fails `ledge verify`.
+#[test]
+fn signed_commits_and_verify() {
+    // a throwaway key, written as PKCS#8 PEM (the format openssl writes)
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("signing.pem");
+    let pem = ledge_rs_core::signing::SigningKey::from_seed(&[42; 32]).to_pem();
+    std::fs::write(&key, pem.as_bytes()).unwrap();
+    let r = Repo::new();
+    let signed = |args: &[&str]| {
+        Command::cargo_bin("ledge")
+            .unwrap()
+            .env("LEDGE_REPO", r.0.path())
+            .env("LEDGE_SIGNING_KEY_FILE", &key)
+            .args(args)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone()
+    };
+    r.put("main", "a.csv", "a\n");
+    signed(&["commit", "main", "-m", "signed"]);
+    let log = String::from_utf8(signed(&["log", "main", "-n", "1"])).unwrap();
+    assert!(log.contains("Signed: ed25519 key "), "{log}");
+    let out = String::from_utf8(signed(&["verify"])).unwrap();
+    assert!(out.contains("1 signed, 1 verified"), "{out}");
+
+    r.put("main", "b.csv", "b\n");
+    r.ok(&["commit", "main", "-m", "no key"]);
+    let out = r.cmd(&["--json", "verify", "main"]).code(7);
+    let v: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["problems"][0]["kind"], "commit-unsigned");
+}
+
 #[test]
 fn conflicts_dirty_branches_and_reset() {
     let r = Repo::new();
