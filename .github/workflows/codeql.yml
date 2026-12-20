@@ -1,0 +1,37 @@
+# CodeQL code scanning (#65): Rust, Python and the workflows themselves.
+# Runs now, while private: the organisation's Enterprise plan includes
+# GitHub Code Security (checked 2026-12-20: code_security enabled on the
+# repository, billed per active committer).
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "23 5 * * 1"   # weekly, for newly published queries
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read          # CodeQL reads its own workflow run (required on private repositories)
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [rust, python, actions]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: github/codeql-action/init@v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - uses: github/codeql-action/analyze@v4.39.7
+        with:
+          category: /language:${{ matrix.language }}
