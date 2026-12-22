@@ -25,7 +25,6 @@ const MAX_DIFFED_FILES: usize = 50;
 /// Rows shown per table preview or row diff.
 const ROWS: usize = 200;
 /// Rows a query returns (file view and SQL Studio).
-#[cfg(feature = "sql")]
 const RESULT_ROWS: usize = 1000;
 /// Entries per directory, in the tree column and per page of the Files table.
 const DIR_PAGE: usize = 200;
@@ -431,9 +430,11 @@ fn query_box(action: &str, hidden: &[(&str, &str)], query: &str, hint: &Html) ->
     html! {
         form.query method="get" action=(action) {
             @for (k, v) in hidden { input type="hidden" name=(k) value=(v); }
-            textarea name="q" spellcheck="false" aria-label="SQL query" { (query) }
+            // Tall enough for the query (no JavaScript to grow it).
+            textarea name="q" spellcheck="false" aria-label="SQL query"
+                rows=(query.lines().count().clamp(3, 20) + 1) { (query) }
             div.qbar {
-                span.muted { (hint) }
+                span.muted.hint { (hint) }
                 span.spacer {}
                 button.primary type="submit" { "Run" }
             }
@@ -449,6 +450,12 @@ fn row_diff_table(d: &ledge_rs_tables::RowDiff) -> Result<Html, ledge_rs_tables:
         );
     }
     let columns: Vec<&String> = d.schema.fields().iter().map(|f| f.name()).collect();
+    let numeric: Vec<bool> = d
+        .schema
+        .fields()
+        .iter()
+        .map(|f| f.data_type().is_numeric())
+        .collect();
     let removed = ledge_rs_tables::display_rows(&d.removed, ROWS)?;
     let added = ledge_rs_tables::display_rows(&d.added, ROWS)?;
     let more = d.removed.num_rows() > ROWS || d.added.num_rows() > ROWS;
@@ -458,11 +465,13 @@ fn row_diff_table(d: &ledge_rs_tables::RowDiff) -> Result<Html, ledge_rs_tables:
         .chain(added.iter().map(|r| ("row-add", "+", r)));
     Ok(html! {
         div.scroll { table.grid.data {
-            thead { tr { th.fit { "±" } @for c in &columns { th { (c) } } } }
+            thead { tr { th.sign { "±" } @for (i, c) in columns.iter().enumerate() { th.num[numeric[i]] { (c) } } } }
             tbody { @for (class, sign, row) in rows {
                 tr class=(class) {
-                    td.fit { (sign) }
-                    @for v in row { @match v { Some(v) => td { (v) }, None => td.null { "null" } } }
+                    td.sign { (sign) }
+                    @for (i, v) in row.iter().enumerate() {
+                        @match v { Some(v) => td.num[numeric[i]] { (v) }, None => td.null { "null" } }
+                    }
                 }
             } }
         } }
@@ -689,6 +698,160 @@ pub(crate) async fn home(State(ui): St, who: Who) -> UiResult<Html> {
         .await)
 }
 
+/// How far a branch's ancestry is searched against the default branch.
+const RELATION_DEPTH: usize = 200;
+/// Branches whose ahead/behind counts the Overview computes.
+const RELATION_BRANCHES: usize = 50;
+/// Commits listed under "Recent activity".
+const RECENT: usize = 8;
+
+/// How a branch relates to the default branch.
+#[derive(Debug, PartialEq, Eq)]
+enum Relation {
+    /// At the same commit.
+    Same,
+    /// Its head is in the default branch's history through a merge.
+    Merged,
+    /// First-parent commits only on the branch, and only on the default branch.
+    Counts { ahead: usize, behind: usize },
+    /// No common commit within [`RELATION_DEPTH`].
+    Unknown,
+}
+
+/// Ahead/behind the default branch for each `(branch, head)`: the default
+/// branch's first-parent chain and its full history (both bounded), then a
+/// first-parent walk from each head until it meets that chain.
+async fn relations(
+    repo: &dyn Repo,
+    default: &str,
+    heads: &[(&str, CommitId)],
+) -> ledge_rs_core::Result<HashMap<String, Relation>> {
+    let chain = repo.log(default, RELATION_DEPTH).await?;
+    let Some(main_head) = chain.first().map(|(id, _)| *id) else {
+        return Ok(HashMap::new());
+    };
+    let pos: HashMap<CommitId, usize> = chain
+        .iter()
+        .enumerate()
+        .map(|(i, (id, _))| (*id, i))
+        .collect();
+    let mut known: HashMap<CommitId, Commit> = chain.into_iter().collect();
+    // Every ancestor of the default branch, through merges too (bounded).
+    let mut history = std::collections::HashSet::new();
+    let mut queue = std::collections::VecDeque::from([main_head]);
+    while let Some(id) = queue.pop_front() {
+        if history.len() >= 4 * RELATION_DEPTH || !history.insert(id) {
+            continue;
+        }
+        queue.extend(parents(repo, &mut known, id).await?);
+    }
+    let mut out = HashMap::new();
+    for (b, head) in heads.iter().take(RELATION_BRANCHES) {
+        let rel = if *head == main_head {
+            Relation::Same
+        } else if let Some(&behind) = pos.get(head) {
+            Relation::Counts { ahead: 0, behind }
+        } else if history.contains(head) {
+            Relation::Merged
+        } else {
+            let (mut id, mut ahead) = (*head, 0);
+            loop {
+                if let Some(&behind) = pos.get(&id) {
+                    break Relation::Counts { ahead, behind };
+                }
+                if ahead >= RELATION_DEPTH {
+                    break Relation::Unknown;
+                }
+                match parents(repo, &mut known, id).await?.first() {
+                    Some(p) => {
+                        id = *p;
+                        ahead += 1;
+                    }
+                    None => break Relation::Unknown,
+                }
+            }
+        };
+        out.insert((*b).to_owned(), rel);
+    }
+    Ok(out)
+}
+
+/// A commit's parents, read once per page.
+async fn parents(
+    repo: &dyn Repo,
+    known: &mut HashMap<CommitId, Commit>,
+    id: CommitId,
+) -> ledge_rs_core::Result<Vec<CommitId>> {
+    if let std::collections::hash_map::Entry::Vacant(e) = known.entry(id) {
+        e.insert(repo.commit_info(id).await?);
+    }
+    Ok(known[&id].parents.clone())
+}
+
+fn relation_html(r: Option<&Relation>) -> Html {
+    html! {
+        @match r {
+            Some(Relation::Same) => span.faint { "up to date" },
+            Some(Relation::Merged) => span.chip.plain { "merged" },
+            Some(Relation::Counts { ahead, behind }) => span.mono title={ (ahead) " ahead, " (behind) " behind" } {
+                span.plus[*ahead > 0].faint[*ahead == 0] { (ahead) " ↑" } " "
+                span.muted[*behind > 0].faint[*behind == 0] { (behind) " ↓" }
+            },
+            Some(Relation::Unknown) => span.faint title={ "no common commit in the last " (RELATION_DEPTH) } { "—" },
+            None => {},
+        }
+    }
+}
+
+/// The Overview's side column: recent activity, tags and settings.
+fn overview_side(
+    ui: &Ui,
+    name: &str,
+    default: &str,
+    recent: &[(CommitId, Commit)],
+    tags: &[(String, CommitId)],
+    protected: &[String],
+    who: &Who,
+) -> Html {
+    html! {
+        aside {
+            div.panel {
+                div.head { span.title { "Recent activity on " (default) } span.spacer {} a.muted href=(ui.log_url(name, default)) { "all →" } }
+                table.grid { tbody { @for (id, c) in recent {
+                    @let id = id.to_string();
+                    tr {
+                        td { a.sha href=(ui.commit_url(name, &id)) { (short(&id)) } }
+                        td.x title=(c.message) { (c.message) }
+                        td.mono.muted { (ago(c.time_ms)) }
+                    }
+                } } }
+            }
+            @if !tags.is_empty() {
+                div.panel {
+                    div.head { span.title { "Tags" } span { (tags.len()) } }
+                    table.grid { tbody { @for (t, id) in tags {
+                        @let id = id.to_string();
+                        tr {
+                            td.mono.x { a href=(ui.tree_url(name, t, "")) { (t) } }
+                            td { a.sha href=(ui.commit_url(name, &id)) { (short(&id)) } }
+                        }
+                    } } }
+                }
+            }
+            div.panel {
+                div.head { span.title { "Repository" } }
+                dl.kv {
+                    dt { "Default branch" } dd.mono { (default) }
+                    dt { "Protected" } dd.mono { @if protected.is_empty() { span.faint { "none" } } @else { (protected.join(", ")) } }
+                    @if let Some(v) = who.as_ref().map(|Extension(v)| v) { dt { "Signed in as" } dd { (v.name) } }
+                }
+            }
+        }
+    }
+}
+
+/// A repository's overview: its branches with how each relates to the
+/// default branch, recent activity, tags and settings (design 0003).
 pub(crate) async fn repo(State(ui): St, who: Who, Path(name): Path<String>) -> UiResult<Html> {
     let r = src(&ui, &who).repo(&name).await?;
     let default = r.default_branch().to_owned();
@@ -705,50 +868,63 @@ pub(crate) async fn repo(State(ui): St, who: Who, Path(name): Path<String>) -> U
         let is_protected = protected.iter().any(|p| glob(p, &b));
         branches.push((b, id, c, dirty, is_protected));
     }
-    branches.sort_by_key(|(b, ..)| *b != default);
-    let names: Vec<String> = branches.iter().map(|(b, ..)| b.clone()).collect();
+    // The default branch first, then the most recently changed.
+    branches.sort_by_key(|(b, _, c, ..)| (*b != default, std::cmp::Reverse(c.time_ms)));
+    let names: Vec<String> = {
+        let mut n: Vec<String> = branches.iter().map(|(b, ..)| b.clone()).collect();
+        n.sort();
+        n
+    };
+    let heads: Vec<(&str, CommitId)> = branches
+        .iter()
+        .map(|(b, id, ..)| (b.as_str(), *id))
+        .collect();
+    let rel = relations(r.as_ref(), &default, &heads).await?;
+    let recent = r.log(&default, RECENT).await?;
     let tags = r.tags().await?;
     let body = html! {
-        h1 { (name) }
-        p.sub {
-            "default branch " b { (default) } " · "
-            b { (branches.len()) } " branches · " b { (tags.len()) } " tags"
-            @if !protected.is_empty() { " · protected: " b.mono { (protected.join(", ")) } }
+        div.headline {
+            h1 { (name) }
+            span.meta {
+                "default branch " b.mono { (default) } " · "
+                b { (branches.len()) } @if branches.len() == 1 { " branch · " } @else { " branches · " }
+                b { (tags.len()) } @if tags.len() == 1 { " tag" } @else { " tags" }
+            }
+            div.actions {
+                a.btn href=(ui.tree_url(&name, &default, "")) { "Browse files" }
+                a.btn href=(ui.repo_url(&name, &format!("/sql?ref={}", enc(&default)))) { "SQL Studio" }
+            }
         }
-        div.panel {
-            div.head { span.title { "Branches" } }
-            table.grid {
-                thead { tr { th { "Branch" } th { "Head" } th.x { "Message" } th { "Author" } th { "When" } th {} } }
-                tbody {
-                    @for (b, id, c, dirty, prot) in &branches {
-                        @let id = id.to_string();
-                        tr {
-                            td {
-                                a href=(ui.tree_url(&name, b, "")) { span.chip.protected[*prot] { (b) } }
-                                @if *dirty > 0 { " " span.chip.changed title="uncommitted changes" { (dirty) " uncommitted" } }
+        div.split.r {
+            div.panel {
+                div.head { span.title { "Branches" } span { (branches.len()) } }
+                table.grid {
+                    thead { tr { th { "Branch" } th { "Head" } th.x { "Last commit" } th { "When" } th { "vs " (default) } th {} } }
+                    tbody {
+                        @for (b, id, c, dirty, prot) in &branches {
+                            @let id = id.to_string();
+                            tr {
+                                td.mono {
+                                    a href=(ui.tree_url(&name, b, "")) { (b) }
+                                    @if *prot { " " span.chip.plain.prot { "protected" } }
+                                    @if *dirty > 0 { " " span.chip.changed title="uncommitted changes" { (dirty) " uncommitted" } }
+                                }
+                                td { a.sha href=(ui.commit_url(&name, &id)) { (short(&id)) } }
+                                td.x title={ (c.message) " (" (author(c)) ")" } { (c.message) }
+                                td.mono.muted { (ago(c.time_ms)) }
+                                td { @if *b != default { (relation_html(rel.get(b.as_str()))) } }
+                                td { @if *b != default {
+                                    a.btn href=(ui.compare_url(&name, &default, b)) { "Compare" }
+                                } }
                             }
-                            td { a.sha href=(ui.commit_url(&name, &id)) { (short(&id)) } }
-                            td.x title=(c.message) { (c.message) }
-                            td.mono.muted { (author(c)) }
-                            td.mono.muted { (ago(c.time_ms)) }
-                            td { @if *b != default {
-                                a.btn href=(ui.compare_url(&name, &default, b)) { "Compare" }
-                            } }
                         }
                     }
                 }
-            }
-        }
-        @if !tags.is_empty() {
-            div.panel {
-                div.head { span.title { "Tags" } }
-                table.grid {
-                    tbody { @for (t, id) in &tags {
-                        @let id = id.to_string();
-                        tr { td { a href=(ui.tree_url(&name, t, "")) { span.chip.plain { (t) } } } td.x { a.sha href=(ui.commit_url(&name, &id)) { (short(&id)) } } }
-                    } }
+                @if branches.len() > RELATION_BRANCHES {
+                    div.empty { "Ahead/behind is shown for the " (RELATION_BRANCHES) " most recently changed branches." }
                 }
             }
+            (overview_side(&ui, &name, &default, &recent, &tags, &protected, &who))
         }
     };
     Ok(Page::new(&ui, &who, Nav::Overview, name.clone())
@@ -1368,7 +1544,7 @@ pub(crate) async fn history(
                                         a.btn href=(ui.blob_q_url(&name, &id, &q.path, uq)) { "View" } " "
                                     }
                                     @if let Some(p) = &prev {
-                                        a.btn href={ (ui.compare_url(&name, p, &id)) "#" (enc(&q.path)) } { "Diff vs previous" }
+                                        a.btn href={ (ui.compare_url(&name, p, &id)) "&file=" (enc(&q.path)) "#" (enc(&q.path)) } { "Diff vs previous" }
                                     }
                                 }
                             }
@@ -1407,7 +1583,17 @@ pub(crate) async fn commit(
         None => Vec::new(),
     };
     let base = c.parents.first().map(ToString::to_string);
-    let files = render_changes(&ui, &name, r.as_ref(), base.as_deref(), &full, &changes).await?;
+    let files = render_changes(
+        &ui,
+        &name,
+        r.as_ref(),
+        base.as_deref(),
+        &full,
+        &changes,
+        None,
+    )
+    .await?
+    .html;
     let body = html! {
         h1 { (c.message) }
         p.sub {
@@ -1445,6 +1631,8 @@ pub(crate) struct CompareQuery {
     /// The header's ref switcher: the same as `head`.
     #[serde(rename = "ref")]
     reference: Option<String>,
+    /// A file whose diff starts open (e.g. from a file's history).
+    file: Option<String>,
 }
 
 pub(crate) async fn compare(
@@ -1475,7 +1663,16 @@ pub(crate) async fn compare(
         .into_iter()
         .take_while(|(id, _)| !base_ids.contains(id))
         .collect();
-    let files = render_changes(&ui, &name, r.as_ref(), Some(&base), &head, &changes).await?;
+    let diffs = render_changes(
+        &ui,
+        &name,
+        r.as_ref(),
+        Some(&base),
+        &head,
+        &changes,
+        q.file.as_deref(),
+    )
+    .await?;
     let select = |id: &str, current: &str| {
         html! {
             select id=(id) name=(id) {
@@ -1485,21 +1682,38 @@ pub(crate) async fn compare(
         }
     };
     let body = html! {
-        h1 { "Compare" }
-        p.sub { "what " b.mono { (head) } " changes relative to " b.mono { (base) } }
-        form.bar method="get" action=(ui.repo_url(&name, "/compare")) {
-            label for="base" { "Base" } (select("base", &base))
-            span.muted { "←" }
-            label for="head" { "Head" } (select("head", &head))
-            button.primary type="submit" { "Compare" }
+        div.headline {
+            h1 { "Compare" }
+            form.cmp method="get" action=(ui.repo_url(&name, "/compare")) {
+                label for="base" { "base" } (select("base", &base))
+                span.faint { "←" }
+                label for="head" { "head" } (select("head", &head))
+                button.primary type="submit" { "Compare" }
+            }
+            span.meta {
+                b { (new_commits.len()) @if new_commits.len() == 50 { "+" } }
+                @if new_commits.len() == 1 { " commit · " } @else { " commits · " }
+                b { (changes.len()) } " files · "
+                span.plus { "+" (diffs.plus) } " " span.minus { "−" (diffs.minus) } " rows/lines"
+            }
+            div.actions {
+                a.btn href=(ui.compare_url(&name, &head, &base)) title="Compare the other way" { "Swap" }
+            }
         }
         @if !new_commits.is_empty() {
-            div.panel {
-                div.head { span.title { "Commits" } span { (new_commits.len()) } }
+            details.panel.commits {
+                summary.strip {
+                    b { (new_commits.len()) @if new_commits.len() == 1 { " commit" } @else { " commits" } }
+                    @for (id, c) in new_commits.iter().take(3) {
+                        @let id = id.to_string();
+                        span { a.sha href=(ui.commit_url(&name, &id)) { (short(&id)) } " " (c.message) }
+                    }
+                    span.faint { "▾ all" }
+                }
                 (commit_rows(&ui, &name, &new_commits))
             }
         }
-        (files)
+        (diffs.html)
     };
     let tags: Vec<String> = r.tags().await?.into_iter().map(|(t, _)| t).collect();
     Ok(
@@ -1539,7 +1753,30 @@ async fn fetch(
     }
 }
 
-/// The changed-files summary and one diff panel per file.
+/// Changed files listed in the navigation column of a compare.
+const NAV_FILES: usize = 1000;
+/// With more diffs than this on a page, text diffs start collapsed (table
+/// diffs and the file asked for stay open).
+const OPEN_TEXT_DIFFS: usize = 6;
+
+/// A compare's split view, and its total added and removed rows or lines.
+struct Diffs {
+    html: Html,
+    plus: usize,
+    minus: usize,
+}
+
+/// One file's diff panel.
+struct FileDiff<'a> {
+    change: &'a Change,
+    content: Html,
+    stats: (usize, usize),
+    /// A row-level (table) diff.
+    rows: bool,
+}
+
+/// The split view of a set of changes: the changed files as a tree on the
+/// left, one collapsible diff per file on the right (design 0003).
 async fn render_changes(
     ui: &Ui,
     repo_name: &str,
@@ -1547,61 +1784,119 @@ async fn render_changes(
     base: Option<&str>,
     head: &str,
     changes: &[Change],
-) -> ledge_rs_core::Result<Html> {
-    let mut panels = Vec::new();
+    open: Option<&str>,
+) -> ledge_rs_core::Result<Diffs> {
+    let mut diffs = Vec::new();
     let (mut plus, mut minus) = (0, 0);
-    for (i, c) in changes.iter().enumerate() {
-        if i >= MAX_DIFFED_FILES {
-            break;
-        }
+    for c in changes.iter().take(MAX_DIFFED_FILES) {
         let old = fetch(repo, base, &c.path, c.left.as_ref()).await?;
         let new = fetch(repo, Some(head), &c.path, c.right.as_ref()).await?;
-        let (content, stats) = file_diff(&c.path, c, &old, &new);
+        let (content, stats, rows) = file_diff(&c.path, c, &old, &new);
         plus += stats.0;
         minus += stats.1;
-        panels.push((c, content, stats));
+        diffs.push(FileDiff {
+            change: c,
+            content,
+            stats,
+            rows,
+        });
     }
+    let stats: HashMap<&str, (usize, usize)> = diffs
+        .iter()
+        .map(|d| (d.change.path.as_str(), d.stats))
+        .collect();
+    let collapse_text = diffs.len() > OPEN_TEXT_DIFFS;
     let k = kind;
-    Ok(html! {
-        div.panel {
-            div.head {
-                span.title { "Changed files" } span { (changes.len()) }
-                span.spacer {}
-                span.stats { span.plus { "+" (plus) } span.minus { "−" (minus) } }
-            }
-            @if changes.is_empty() { div.empty { "No changes." } } @else {
-                table.grid { tbody {
-                    @for c in changes {
-                        tr {
-                            td.fit { span.chip.(k(c)) { (k(c)) } }
-                            td.mono { a href={ "#" (enc(&c.path)) } { (c.path) } }
-                            td.num { @if let Some(e) = &c.right { (size(e.size)) } @else if let Some(e) = &c.left { (size(e.size)) } }
-                        }
-                    }
-                } }
-            }
-        }
-        @for (c, content, (p, m)) in &panels {
-            div.panel id=(enc(&c.path)) {
+    let html = html! {
+        div.split {
+            aside.side.panel {
                 div.head {
-                    span.chip.(k(c)) { (k(c)) }
-                    @let link_ref = if c.right.is_some() { head } else { base.unwrap_or(head) };
-                    a.title href=(ui.blob_url(repo_name, link_ref, &c.path)) { (c.path) }
+                    span.title { "Changed files" } span { (changes.len()) }
                     span.spacer {}
-                    span.stats { span.plus { "+" (p) } span.minus { "−" (m) } }
+                    span.stats { span.plus { "+" (plus) } span.minus { "−" (minus) } }
                 }
-                (content)
+                (changes_nav(changes, &stats))
+            }
+            div {
+                @if changes.is_empty() { div.panel { div.empty { "No changes." } } }
+                @for d in &diffs {
+                    @let c = d.change;
+                    @let link_ref = if c.right.is_some() { head } else { base.unwrap_or(head) };
+                    details.file id=(enc(&c.path)) open[d.rows || !collapse_text || open == Some(c.path.as_str())] {
+                        summary {
+                            span.chip.(k(c)) { (k(c)) }
+                            span.p { (c.path) }
+                            @if d.rows { span.faint { "rows (multiset)" } }
+                            span.r {
+                                span.plus { "+" (d.stats.0) } span.minus { "−" (d.stats.1) }
+                                a.btn href=(ui.blob_url(repo_name, link_ref, &c.path)) { "View" }
+                            }
+                        }
+                        (d.content)
+                    }
+                }
+                @if changes.len() > MAX_DIFFED_FILES {
+                    p.muted { "Diffs are shown for the first " (MAX_DIFFED_FILES) " files." }
+                }
             }
         }
-        @if changes.len() > MAX_DIFFED_FILES {
-            p.muted { "Diffs are shown for the first " (MAX_DIFFED_FILES) " files." }
+    };
+    Ok(Diffs { html, plus, minus })
+}
+
+/// The changed files as a tree, grouped by directory, each linked to its
+/// diff (or listed only, past [`MAX_DIFFED_FILES`]).
+fn changes_nav(changes: &[Change], stats: &HashMap<&str, (usize, usize)>) -> Html {
+    let shown = &changes[..changes.len().min(NAV_FILES)];
+    // Consecutive runs of files in the same directory (changes are in path order).
+    let mut groups: Vec<(&str, Vec<&Change>)> = Vec::new();
+    for c in shown {
+        let dir = parent_dir(&c.path);
+        match groups.last_mut() {
+            Some((d, files)) if *d == dir => files.push(c),
+            _ => groups.push((dir, vec![c])),
         }
-    })
+    }
+    let letter = |c: &Change| match kind(c) {
+        "added" => "A",
+        "removed" => "D",
+        _ => "M",
+    };
+    let sum = |files: &[&Change]| {
+        files.iter().fold((0, 0), |(p, m), c| {
+            let (a, b) = stats.get(c.path.as_str()).copied().unwrap_or_default();
+            (p + a, m + b)
+        })
+    };
+    let stat = |(p, m): (usize, usize)| {
+        html! { span.stat { @if p > 0 { span.plus { "+" (p) } } " " @if m > 0 { span.minus { "−" (m) } } } }
+    };
+    html! {
+        nav.tree.changes aria-label="Changed files" {
+            @for (dir, files) in &groups {
+                @if !dir.is_empty() {
+                    a.item href={ "#" (enc(&files[0].path)) } title=(dir) {
+                        span.ic { "▾" } span.tname { (dir) } (stat(sum(files)))
+                    }
+                }
+                @for c in files {
+                    a.item.d1[!dir.is_empty()] href={ "#" (enc(&c.path)) } title=(c.path) {
+                        span.chip.plain.letter.(kind(c)) { (letter(c)) }
+                        span.tname { (&c.path[dir.len()..]) }
+                        @if let Some(s) = stats.get(c.path.as_str()) { (stat(*s)) }
+                    }
+                }
+            }
+            @if changes.len() > shown.len() {
+                div.item.more { "and " (changes.len() - shown.len()) " more" }
+            }
+        }
+    }
 }
 
 /// One file's diff: row-level for tables, unified for text, a summary
 /// otherwise. Returns (markup, (added, removed)).
-fn file_diff(path: &str, c: &Change, old: &Bytes, new: &Bytes) -> (Html, (usize, usize)) {
+fn file_diff(path: &str, c: &Change, old: &Bytes, new: &Bytes) -> (Html, (usize, usize), bool) {
     if let Some(f) = sql::format_of(path) {
         let old_side = c.left.as_ref().map(|_| old.clone());
         let new_side = c.right.as_ref().map(|_| new.clone());
@@ -1609,14 +1904,15 @@ fn file_diff(path: &str, c: &Change, old: &Bytes, new: &Bytes) -> (Html, (usize,
         if let Ok(d) = ledge_rs_tables::diff_bytes(path, f, old_side, new_side)
             && let Ok(m) = row_diff_table(&d)
         {
-            return (m, (d.added.num_rows(), d.removed.num_rows()));
+            return (m, (d.added.num_rows(), d.removed.num_rows()), true);
         }
     }
     match (diff::as_text(old), diff::as_text(new)) {
-        (Some(o), Some(n)) => (diff::unified(o, n), diff::stats(o, n)),
+        (Some(o), Some(n)) => (diff::unified(o, n), diff::stats(o, n), false),
         _ => (
             html! { div.empty { "Binary or large file: " (size(old.len() as u64)) " → " (size(new.len() as u64)) } },
             (0, 0),
+            false,
         ),
     }
 }
@@ -1696,6 +1992,8 @@ pub(crate) struct SqlQuery {
     q: String,
 }
 
+/// SQL Studio: free-form read-only queries over every tabular file at a ref.
+/// The tables, with their columns, are listed on the left (design 0003).
 pub(crate) async fn sql(
     State(ui): St,
     who: Who,
@@ -1706,11 +2004,11 @@ pub(crate) async fn sql(
     let reference = q.reference.unwrap_or_else(|| r.default_branch().to_owned());
     let (tables, catalog_truncated) =
         discover_tables(r.as_ref(), &reference, MAX_SQL_TABLES, MAX_SQL_SCANNED).await?;
-    let mut name_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut name_counts: HashMap<&str, usize> = HashMap::new();
     for (t, ..) in &tables {
         *name_counts.entry(t.as_str()).or_default() += 1;
     }
-    let query_for = |t: &str, p: &str| {
+    let starter = |t: &str, p: &str| {
         if name_counts.get(t).copied().unwrap_or(0) > 1 {
             sql::exact_path_query(p)
         } else {
@@ -1720,105 +2018,209 @@ pub(crate) async fn sql(
     let query = if q.q.trim().is_empty() {
         tables
             .first()
-            .map_or_else(String::new, |(t, p, _)| query_for(t, p))
+            .map_or_else(String::new, |(t, p, _)| starter(t, p))
     } else {
         q.q.clone()
     };
     let (result, queried_paths) =
         run_sql(r.as_ref(), &reference, &tables, catalog_truncated, &query).await;
+    let columns = all_columns(r.as_ref(), &reference, &tables).await;
     let branches = r.branches().await?;
     let tags: Vec<String> = r.tags().await?.into_iter().map(|(t, _)| t).collect();
-    let refs: Vec<&String> = branches.iter().chain(&tags).collect();
-    let mut changes = HashMap::new();
+    let mut changes = Vec::new();
     for p in &queried_paths {
         let v = file_versions(r.as_ref(), &reference, p, LAST_CHANGE_DEPTH).await?;
-        changes.insert(p.clone(), v.last());
+        changes.push((p, v.last()));
     }
     let collisions = name_counts.values().filter(|&&c| c > 1).count();
-    let tables_panel = sql_tables_panel(
-        &ui,
-        &name,
-        &reference,
-        &tables,
-        &name_counts,
-        &changes,
-        catalog_truncated,
-        collisions,
-    );
-    let body = html! {
-        h1 { "SQL" }
-        p.sub { "read-only queries over the tabular files at " b.mono { (reference) } " (CSV, TSV, Parquet, JSON lines)" }
-        form method="get" action=(ui.repo_url(&name, "/sql")) {
-            div.bar.panel style="padding:12px 18px;display:flex;gap:10px;align-items:center" {
-                label for="ref" { "Ref" }
-                input id="ref" name="ref" list="refs" value=(reference) title="branch, tag, commit id or expression such as main~3";
-                datalist id="refs" { @for b in &refs { option value=(b) {} } }
-                span.muted { "branch, tag, commit or " code { "main~3" } }
-                span.spacer {}
-                button.primary type="submit" { "Run" }
-            }
-            textarea name="q" spellcheck="false" { (query) }
-        }
-        div style="height:14px" {}
-        (result_panel(result.as_ref()))
-        (tables_panel)
+    let catalog = Catalog {
+        ui: &ui,
+        name: &name,
+        reference: &reference,
+        tables: &tables,
+        name_counts: &name_counts,
+        columns: &columns,
+        open: &queried_paths,
     };
-    Ok(Page::new(&ui, &who, Nav::Sql, format!("{name}: SQL"))
-        .in_repo(&name, Some(&reference))
-        .with_refs(&branches, &tags)
-        .here(format!("/sql?q={}", enc(&q.q)))
-        .render(&body)
-        .await)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn sql_tables_panel(
-    ui: &Ui,
-    name: &str,
-    reference: &str,
-    tables: &[(String, String, Entry)],
-    name_counts: &std::collections::HashMap<&str, usize>,
-    changes: &HashMap<String, LastChange>,
-    catalog_truncated: bool,
-    collisions: usize,
-) -> Html {
-    html! {
-        div.panel {
-            div.head {
-                span.title { "Tables" }
-                span { (tables.len()) @if catalog_truncated { "+" } }
-            }
-            @if collisions > 0 {
-                div.empty {
-                    "Some paths share a sanitized table name; quote the exact file path in SQL (e.g. "
-                    code { "\"dir/file.parquet\"" } ")."
+    let hint = html! {
+        label for="ref" { "at" }
+        input.ref id="ref" name="ref" list="refs" value=(reference) title="branch, tag, commit id or expression such as main~3";
+        datalist id="refs" { @for b in branches.iter().chain(&tags) { option value=(b) {} } }
+        "read-only · " (RESULT_ROWS) " rows max"
+    };
+    let body = html! {
+        div.split {
+            aside.side.panel {
+                div.head {
+                    span.title { "Tables" } span { (tables.len()) @if catalog_truncated { "+" } }
                 }
-            }
-            @if tables.is_empty() { div.empty { "No CSV, TSV, Parquet or JSON-lines files at this ref." } } @else {
-                table.grid {
-                    thead { tr { th { "Table" } th.x { "File" } th.num { "Size" } th { "Written" } th { "Last commit" } } }
-                    tbody { @for (t, p, e) in tables {
-                        @let collided = name_counts.get(t.as_str()).copied().unwrap_or(0) > 1;
-                        @let q = if collided { sql::exact_path_query(p) } else { format!("SELECT * FROM {t} LIMIT 20") };
-                        tr {
-                            td.mono {
-                                a href=(ui.sql_url(name, reference, &q)) {
-                                    @if collided { (sql::quoted_ident(p)) } @else { (t) }
-                                }
-                            }
-                            td.mono.muted { a href=(ui.blob_url(name, reference, p)) { (p) } }
-                            td.num { (size(e.size)) }
-                            td.mono.muted { (ago(e.mtime_ms)) }
-                            td { @if let Some(l) = changes.get(p) { (last_change_html(ui, name, l)) } @else {
-                                a.muted href=(ui.repo_url(name, &format!("/history?ref={}&path={}", enc(reference), enc(p)))) { "history" }
-                            } }
-                        }
-                    } }
+                (catalog.nav())
+                @if collisions > 0 {
+                    div.note { "Some paths share a table name; those are listed by path. Quote the path in SQL, e.g. " code { "\"dir/file.csv\"" } "." }
                 }
                 @if catalog_truncated {
-                    div.empty {
-                        "Showing the first " (tables.len()) " discovered tables. Query any file directly by quoting its path, e.g. "
-                        code { "SELECT * FROM \"path/to/file.parquet\" LIMIT 20" } "."
+                    div.note { "Showing the first " (tables.len()) " tables found. Quote any file's path to query it, e.g. " code { "\"path/to/file.parquet\"" } "." }
+                }
+                @if tables.len() > SCHEMA_TABLES {
+                    div.note { "Columns are shown for the first " (SCHEMA_TABLES) " tables." }
+                }
+            }
+            div {
+                div.headline {
+                    h1 { "SQL Studio" }
+                    span.meta { "read-only queries over the CSV, TSV, Parquet and JSON-lines files at " b.mono { (reference) } }
+                }
+                (query_box(&ui.repo_url(&name, "/sql"), &[], &query, &hint))
+                (result_panel(result.as_ref()))
+                @if !changes.is_empty() {
+                    div.panel {
+                        div.head { span.title { "Files in this query" } }
+                        table.grid { tbody { @for (p, l) in &changes {
+                            tr {
+                                td.mono { a href=(ui.blob_url(&name, &reference, p)) { (p) } }
+                                td.x { (last_change_html(&ui, &name, l)) }
+                                td { a.btn href=(ui.history_url(&name, &reference, p, None)) { "History" } }
+                            }
+                        } } }
+                    }
+                }
+            }
+        }
+    };
+    Ok(
+        Page::new(&ui, &who, Nav::Sql, format!("{name}: SQL Studio"))
+            .in_repo(&name, Some(&reference))
+            .with_refs(&branches, &tags)
+            .here(format!("/sql?q={}", enc(&q.q)))
+            .render(&body)
+            .await,
+    )
+}
+
+/// Columns are shown for at most this many tables in SQL Studio; each
+/// costs one or two ranged reads.
+const SCHEMA_TABLES: usize = 100;
+/// Bytes read from the start of a CSV or JSON file (or the end of a Parquet
+/// file) to find its columns.
+#[cfg(feature = "sql")]
+const PEEK_BYTES: u64 = 64 * 1024;
+/// The largest Parquet footer read for its columns.
+#[cfg(feature = "sql")]
+const MAX_FOOTER: u64 = 4 * 1024 * 1024;
+
+/// The columns of one tabular file, from its first (CSV, JSON) or last
+/// (Parquet) bytes. `None` if they can't be read: the list is a convenience,
+/// and the query itself reports real errors.
+#[cfg(feature = "sql")]
+async fn table_columns(
+    repo: &dyn Repo,
+    reference: &str,
+    path: &str,
+    size: u64,
+) -> Option<Vec<(String, String)>> {
+    use ledge_rs_core::ByteRange;
+    let format = sql::format_of(path)?;
+    if size == 0 {
+        return None;
+    }
+    let range = match format {
+        ledge_rs_tables::Format::Parquet => ByteRange::Suffix(PEEK_BYTES),
+        _ => ByteRange::Bounded {
+            start: 0,
+            end: PEEK_BYTES.min(size),
+        },
+    };
+    let bytes = repo.get_range(reference, path, range).await.ok()??;
+    match sql::peek_columns(format, &bytes, size).ok()? {
+        sql::Peek::Columns(c) => Some(c),
+        sql::Peek::NeedTail(n) if n <= MAX_FOOTER => {
+            let bytes = repo
+                .get_range(reference, path, ByteRange::Suffix(n))
+                .await
+                .ok()??;
+            match sql::peek_columns(format, &bytes, size).ok()? {
+                sql::Peek::Columns(c) => Some(c),
+                sql::Peek::NeedTail(_) => None,
+            }
+        }
+        sql::Peek::NeedTail(_) => None,
+    }
+}
+
+/// The columns of the first [`SCHEMA_TABLES`] tables, eight at a time.
+#[cfg_attr(not(feature = "sql"), allow(clippy::unused_async))]
+async fn all_columns(
+    repo: &dyn Repo,
+    reference: &str,
+    tables: &[(String, String, Entry)],
+) -> HashMap<String, Vec<(String, String)>> {
+    #[cfg(feature = "sql")]
+    {
+        let mut out = HashMap::new();
+        let first: Vec<_> = tables.iter().take(SCHEMA_TABLES).collect();
+        for chunk in first.chunks(8) {
+            let got = futures::future::join_all(
+                chunk
+                    .iter()
+                    .map(|(_, p, e)| table_columns(repo, reference, p, e.size)),
+            )
+            .await;
+            for ((_, p, _), cols) in chunk.iter().zip(got) {
+                if let Some(cols) = cols {
+                    out.insert(p.clone(), cols);
+                }
+            }
+        }
+        out
+    }
+    #[cfg(not(feature = "sql"))]
+    {
+        let _ = (repo, reference, tables);
+        HashMap::new()
+    }
+}
+
+/// SQL Studio's table list: one `<details>` per table with its columns, the
+/// file it reads, and a starter query.
+struct Catalog<'a> {
+    ui: &'a Ui,
+    name: &'a str,
+    reference: &'a str,
+    tables: &'a [(String, String, Entry)],
+    name_counts: &'a HashMap<&'a str, usize>,
+    columns: &'a HashMap<String, Vec<(String, String)>>,
+    /// Paths the current query reads: their entries start open.
+    open: &'a [String],
+}
+
+impl Catalog<'_> {
+    fn nav(&self) -> Html {
+        let (ui, name, r) = (self.ui, self.name, self.reference);
+        html! {
+            @if self.tables.is_empty() {
+                div.empty { "No CSV, TSV, Parquet or JSON-lines files at this ref." }
+            }
+            nav.tree.catalog aria-label="Tables" {
+                @for (t, p, e) in self.tables {
+                    @let collided = self.name_counts.get(t.as_str()).copied().unwrap_or(0) > 1;
+                    @let label = if collided { sql::quoted_ident(p) } else { t.clone() };
+                    @let starter = if collided { sql::exact_path_query(p) } else { format!("SELECT * FROM {t} LIMIT 20") };
+                    details open[self.open.contains(p)] {
+                        summary.item title=(p) {
+                            span.ic { "⊞" } span.mono.tname { (label) } span.stat { (size(e.size)) }
+                        }
+                        div.cols {
+                            @match self.columns.get(p) {
+                                Some(cols) => {
+                                    @for (c, ty) in cols { span.col { (c) " " span.ty { (ty) } } }
+                                },
+                                None => span.faint { "columns not read" },
+                            }
+                            div.links {
+                                a href=(ui.blob_url(name, r, p)) title="Open the file" { (p) }
+                                " · " a href=(ui.sql_url(name, r, &starter)) { "query" }
+                            }
+                        }
                     }
                 }
             }
@@ -2006,6 +2408,13 @@ mod tests {
             .unwrap();
         repo.create_branch("run-1", "main").await.unwrap();
         repo.create_tag("v1", "main").await.unwrap();
+        repo.create_branch("run-2", "main").await.unwrap();
+        repo.put("run-2", "marts/daily/orders.csv", Bytes::from("a\n2\n"))
+            .await
+            .unwrap();
+        repo.commit("run-2", "run 2", std::collections::BTreeMap::new())
+            .await
+            .unwrap();
         crate::router(Arc::new(catalog), "/ui")
     }
 
@@ -2123,6 +2532,115 @@ mod tests {
         .await;
         assert_eq!(status, 200);
         assert!(html.contains("class=\"notice error\""), "{html}");
+    }
+
+    /// #97 PR 4: SQL Studio is a split view. Every table at the ref is
+    /// listed with its columns; the tables the query reads start open.
+    #[cfg(feature = "sql")]
+    #[tokio::test]
+    async fn sql_studio_lists_tables_with_columns() {
+        let app = demo().await;
+        let q = enc("SELECT count(*) AS n FROM marts_daily_orders");
+        let (status, _, html) = get(&app, &format!("/r/lake/sql?ref=main&q={q}")).await;
+        assert_eq!(status, 200);
+        assert!(html.contains("<nav class=\"tree catalog\""));
+        assert!(
+            html.contains(
+                "<details open><summary class=\"item\" title=\"marts/daily/orders.csv\">"
+            ),
+            "{html}"
+        );
+        assert!(html.contains("<span class=\"col\">a <span class=\"ty\">i64</span></span>"));
+        assert!(html.contains("<td class=\"num\">1</td>"), "the count");
+        // the ref is part of the query form; the file read is listed with its last commit
+        assert!(html.contains("name=\"ref\" list=\"refs\" value=\"main\""));
+        assert!(html.contains("Files in this query"));
+        // a blank query starts on the first table
+        let (_, _, html) = get(&app, "/r/lake/sql?ref=main").await;
+        assert!(html.contains("SELECT * FROM marts_daily_orders LIMIT 20</textarea>"));
+    }
+
+    /// #97 PR 3: Compare is a split view: the changed files as a tree, and
+    /// one collapsible diff per file; commits fold into one line.
+    #[tokio::test]
+    async fn compare_is_a_split_view_with_collapsible_diffs() {
+        let app = demo().await;
+        let (status, _, html) = get(&app, "/r/lake/compare?base=v1&head=main").await;
+        assert_eq!(status, 200);
+        assert!(html.contains("No changes."));
+        // run-1 changes the table; the diff is open, the commit folds
+        let (status, _, html) = get(&app, "/r/lake/compare?base=main&head=run-2").await;
+        assert_eq!(status, 200);
+        assert!(html.contains("<nav class=\"tree changes\""), "{html}");
+        assert!(html.contains("href=\"#marts/daily/orders.csv\""));
+        assert!(html.contains("<span class=\"chip plain letter changed\">M</span>"));
+        assert!(html.contains("<details class=\"file\" id=\"marts/daily/orders.csv\" open>"));
+        assert!(html.contains("rows (multiset)"));
+        assert!(html.contains("<details class=\"panel commits\">"));
+        assert!(html.contains("/compare?base=run-2&amp;head=main"), "swap");
+    }
+
+    /// #97 PR 5: the Overview shows how each branch relates to the default
+    /// branch: up to date, merged, or ahead/behind (first-parent counts).
+    #[tokio::test]
+    async fn overview_shows_ahead_behind_and_merged() {
+        use ledge_rs_core::{Catalog, MergeOptions};
+        use object_store::memory::InMemory;
+        let catalog = Catalog::new(Arc::new(InMemory::new()), "");
+        let repo = catalog.create("lake", "main").await.unwrap();
+        repo.set_protected_branches(vec![]).await.unwrap();
+        let meta = std::collections::BTreeMap::new;
+        repo.put("main", "a.txt", Bytes::from("1")).await.unwrap();
+        repo.commit("main", "load", meta()).await.unwrap();
+        repo.create_branch("stale", "main").await.unwrap();
+        repo.create_branch("feature", "main").await.unwrap();
+        repo.put("feature", "f.txt", Bytes::from("f"))
+            .await
+            .unwrap();
+        repo.commit("feature", "feature work", meta())
+            .await
+            .unwrap();
+        repo.create_branch("run", "main").await.unwrap();
+        repo.put("run", "r.txt", Bytes::from("r")).await.unwrap();
+        repo.commit("run", "run", meta()).await.unwrap();
+        repo.merge("run", "main", &MergeOptions::default())
+            .await
+            .unwrap();
+        repo.create_branch("fresh", "main").await.unwrap();
+
+        let heads: Vec<(String, CommitId)> = {
+            let mut out = Vec::new();
+            for b in ["stale", "feature", "run", "fresh"] {
+                out.push((b.to_owned(), repo.resolve(b).await.unwrap()));
+            }
+            out
+        };
+        let heads: Vec<(&str, CommitId)> = heads.iter().map(|(b, id)| (b.as_str(), *id)).collect();
+        let rel = relations(&repo, "main", &heads).await.unwrap();
+        assert_eq!(
+            rel["stale"],
+            Relation::Counts {
+                ahead: 0,
+                behind: 1
+            }
+        );
+        assert_eq!(
+            rel["feature"],
+            Relation::Counts {
+                ahead: 1,
+                behind: 1
+            }
+        );
+        assert_eq!(rel["run"], Relation::Merged);
+        assert_eq!(rel["fresh"], Relation::Same);
+
+        let app = crate::router(Arc::new(catalog), "/ui");
+        let (status, _, html) = get(&app, "/r/lake").await;
+        assert_eq!(status, 200);
+        assert!(html.contains("title=\"1 ahead, 1 behind\""), "{html}");
+        assert!(html.contains(">merged</span>"));
+        assert!(html.contains("up to date"));
+        assert!(html.contains("Recent activity on main"));
     }
 
     /// The versions walk: uncommitted changes, edits and the first commit.
